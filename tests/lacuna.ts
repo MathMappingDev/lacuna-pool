@@ -5,16 +5,19 @@ import {
   createAccount,
   createInitializeMint2Instruction,
   createInitializeTransferFeeConfigInstruction,
+  AuthorityType,
   createMint,
   ExtensionType,
   getAssociatedTokenAddressSync,
   getMintLen,
   getOrCreateAssociatedTokenAccount,
   mintTo,
+  setAuthority,
   TOKEN_2022_PROGRAM_ID,
   TOKEN_PROGRAM_ID,
 } from "@solana/spl-token";
 import {
+  be32,
   closeBuffers,
   commitmentPda,
   commitmentOf,
@@ -23,6 +26,7 @@ import {
   ciphertextHash,
   emptySpend,
   encryptNote,
+  freezeAllowPda,
   getHasher,
   hash2,
   keysFromPhrase,
@@ -34,7 +38,9 @@ import {
   notePda,
   outputOf,
   parseAddress,
+  poiOkPda,
   programDataPda,
+  proveInnocence,
   proveTransact,
   randomBlinding,
   relayPda,
@@ -45,6 +51,7 @@ import {
   shieldToken,
   spendable,
   splitGross,
+  submitProveInnocence,
   submitTransact,
   swapExecute,
   swapPrepare,
@@ -457,6 +464,7 @@ describe("Lacuna Solana pool", function () {
     const tokenId = mintField(nft);
     const payerAta = await createAccount(provider.connection, wallet, nft, payer);
     await mintTo(provider.connection, wallet, nft, payerAta, payer, 1);
+    await setAuthority(provider.connection, wallet, nft, payer, AuthorityType.MintTokens, null);
     const alice = await createWallet();
     const bob = await createWallet();
     await shieldNft({
@@ -799,6 +807,320 @@ describe("Lacuna Solana pool", function () {
       program.programId,
     );
     expect(await provider.connection.getAccountInfo(rootAccount)).to.not.equal(null);
+  });
+
+  it("refuses a freeze authority unless the owner listed the mint", async function () {
+    const frozen = await createMint(provider.connection, wallet, payer, payer, 9);
+    const tokenId = mintField(frozen);
+    const payerAta = await getOrCreateAssociatedTokenAccount(provider.connection, wallet, frozen, payer);
+    await mintTo(provider.connection, wallet, frozen, payerAta.address, payer, 1_000_000);
+    const alice = await createWallet();
+    try {
+      await shieldToken({
+        program,
+        payer,
+        mint: frozen,
+        amount: 100_000n,
+        npk: alice.npk,
+        blinding: randomBlinding(),
+        viewingPublic: alice.viewingPublic,
+        tokenId,
+      });
+      expect.fail("expected BadMint");
+    } catch (error: unknown) {
+      expect(String(error)).to.match(/BadMint|custom program error|Simulation failed/i);
+    }
+    await program.methods
+      .allowFreeze()
+      .accounts({
+        payer,
+        config: configPda()[0],
+        mint: frozen,
+        freezeAllow: freezeAllowPda(frozen)[0],
+        systemProgram: SystemProgram.programId,
+      })
+      .rpc();
+    await shieldToken({
+      program,
+      payer,
+      mint: frozen,
+      amount: 100_000n,
+      npk: alice.npk,
+      blinding: randomBlinding(),
+      viewingPublic: alice.viewingPublic,
+      tokenId,
+    });
+    const notes = (await scan(program, alice)).filter((note) => note.token === tokenId);
+    expect(notes.length).to.be.greaterThan(0);
+  });
+
+  it("refuses an NFT that can still be minted", async function () {
+    const nft = await createMint(provider.connection, wallet, payer, null, 0);
+    const tokenId = mintField(nft);
+    const payerAta = await createAccount(provider.connection, wallet, nft, payer);
+    await mintTo(provider.connection, wallet, nft, payerAta, payer, 1);
+    const alice = await createWallet();
+    try {
+      await shieldNft({
+        program,
+        payer,
+        mint: nft,
+        npk: alice.npk,
+        blinding: randomBlinding(),
+        viewingPublic: alice.viewingPublic,
+        tokenId,
+      });
+      expect.fail("expected BadMint");
+    } catch (error: unknown) {
+      expect(String(error)).to.match(/BadMint|custom program error|Simulation failed/i);
+    }
+  });
+
+  it("credits leftover swap input to the treasury", async function () {
+    const sell = await createMint(provider.connection, wallet, payer, null, 9);
+    const buy = await createMint(provider.connection, wallet, payer, null, 9);
+    const sellId = mintField(sell);
+    const buyId = mintField(buy);
+    const alice = await createWallet();
+    const payerSell = await getOrCreateAssociatedTokenAccount(provider.connection, wallet, sell, payer);
+    await mintTo(provider.connection, wallet, sell, payerSell.address, payer, 1_000_000);
+    await shieldToken({
+      program,
+      payer,
+      mint: sell,
+      amount: 1_000_000n,
+      npk: alice.npk,
+      blinding: randomBlinding(),
+      viewingPublic: alice.viewingPublic,
+      tokenId: sellId,
+    });
+    const [ammAuth] = PublicKey.findProgramAddressSync([Buffer.from("amm")], ammProgram.programId);
+    const vault = vaultPda()[0];
+    await getOrCreateAssociatedTokenAccount(provider.connection, wallet, sell, ammAuth, true);
+    const ammBuy = await getOrCreateAssociatedTokenAccount(provider.connection, wallet, buy, ammAuth, true);
+    await mintTo(provider.connection, wallet, buy, ammBuy.address, payer, 200_000);
+    const tree = await loadTree(program);
+    const note = (await scan(program, alice)).filter((item) => item.token === sellId).pop()!;
+    const parked = 400_000n;
+    const hopFill = 200_000n;
+    const change = outputOf(note.value - parked, alice.npk, randomBlinding(), sellId);
+    const outBlinding = randomBlinding();
+    const refundBlinding = randomBlinding();
+    const prepared = await swapPrepare({
+      pool: program,
+      payer,
+      root: tree.tree(note.treeNumber).path(note.index).root,
+      token: sellId,
+      mintIn: sell,
+      mintOut: buy,
+      hop: ammProgram.programId,
+      minOut: hopFill,
+      amountIn: parked,
+      inputs: [await spendable(alice, note, tree), emptySpend()],
+      outputs: [change, outputOf(0n, 0n, 0n)],
+      ciphertexts: [
+        encryptNote({ value: note.value - parked, blinding: change.blinding, token: sellId }, alice.viewingPublic),
+        "0x",
+      ],
+      outNpk: alice.npk,
+      outBlinding,
+      refundNpk: alice.npk,
+      refundBlinding,
+      viewingPublic: alice.viewingPublic,
+      accounts: {
+        tokenMint0: sell,
+        vaultAta0: getAssociatedTokenAddressSync(sell, vault, true),
+        tokenProgram: TOKEN_PROGRAM_ID,
+      },
+    });
+    const swapIx = await ammProgram.methods
+      .swap(new anchor.BN(hopFill.toString()))
+      .accounts({
+        user: prepared.escrow,
+        ammAuthority: ammAuth,
+        mintIn: sell,
+        mintOut: buy,
+        userSource: getAssociatedTokenAddressSync(sell, prepared.escrow, true),
+        userDest: getAssociatedTokenAddressSync(buy, vault, true),
+        ammSource: getAssociatedTokenAddressSync(sell, ammAuth, true),
+        ammDest: ammBuy.address,
+        tokenProgram: TOKEN_PROGRAM_ID,
+      })
+      .instruction();
+    const feesBefore = BigInt(
+      (
+        await program.account.tokenState.fetch(
+          tokenPda(Buffer.from(sellId.toString(16).padStart(64, "0"), "hex"))[0],
+        )
+      ).feeBalance.toString(),
+    );
+    await swapExecute({
+      pool: program,
+      payer,
+      nullifier0: prepared.nullifier0,
+      mintIn: sell,
+      mintOut: buy,
+      hop: {
+        programId: ammProgram.programId,
+        data: Buffer.from(swapIx.data),
+        accounts: swapIx.keys.map((key) => ({
+          pubkey: key.pubkey,
+          isWritable: key.isWritable,
+          isSigner: key.pubkey.equals(prepared.escrow) ? false : key.isSigner,
+        })),
+      },
+      amountOut: hopFill,
+      outNpk: alice.npk,
+      outBlinding,
+      outCiphertext: prepared.outCiphertext,
+      tokenIdOut: buyId,
+    });
+    const feesAfter = BigInt(
+      (
+        await program.account.tokenState.fetch(
+          tokenPda(Buffer.from(sellId.toString(16).padStart(64, "0"), "hex"))[0],
+        )
+      ).feeBalance.toString(),
+    );
+    expect(feesAfter - feesBefore).to.equal(parked - hopFill);
+  });
+
+  it("records a proof of innocence and gates public unshields when required", async function () {
+    const alice = await createWallet();
+    const bob = await createWallet();
+    const gross = BigInt(LAMPORTS_PER_SOL) / 10n;
+    await shieldSol({
+      program,
+      payer,
+      gross,
+      npk: alice.npk,
+      blinding: randomBlinding(),
+      viewingPublic: alice.viewingPublic,
+    });
+    await shieldSol({
+      program,
+      payer,
+      gross,
+      npk: bob.npk,
+      blinding: randomBlinding(),
+      viewingPublic: bob.viewingPublic,
+    });
+    const tree = await loadTree(program);
+    const aliceNotes = await scan(program, alice);
+    const bobNotes = await scan(program, bob);
+    const aliceNote = aliceNotes[aliceNotes.length - 1];
+    const bobNote = bobNotes[bobNotes.length - 1];
+    const assoc = new NoteTree(await getHasher());
+    assoc.insert(aliceNote.commitment);
+    const path = assoc.path(0);
+    await program.methods.setInnocenceRoot([...be32(path.root)]).accounts({ payer }).rpc();
+
+    try {
+      await proveInnocence({
+        innocenceRoot: path.root,
+        value: bobNote.value,
+        npk: bob.npk,
+        blinding: bobNote.blinding,
+        token: bobNote.token,
+        spendingKey: bob.spendingKey,
+        siblings: path.siblings,
+        indices: path.indices,
+      });
+      expect.fail("expected a note outside the association set to fail");
+    } catch (error: unknown) {
+      expect(String(error)).to.match(/Assert Failed|Error in template|innocence/i);
+    }
+
+    const proved = await submitProveInnocence({
+      program,
+      payer,
+      request: {
+        innocenceRoot: path.root,
+        value: aliceNote.value,
+        npk: alice.npk,
+        blinding: aliceNote.blinding,
+        token: aliceNote.token,
+        spendingKey: alice.spendingKey,
+        siblings: path.siblings,
+        indices: path.indices,
+      },
+    });
+    const marker = await provider.connection.getAccountInfo(
+      poiOkPda(be32(proved.nullifier), be32(path.root))[0],
+    );
+    expect(marker).to.not.equal(null);
+
+    await program.methods.setPoiRequired(true).accounts({ payer }).rpc();
+    try {
+      try {
+        await submitTransact({
+          program,
+          payer,
+          root: tree.tree(bobNote.treeNumber).path(bobNote.index).root,
+          token: 0n,
+          inputs: [await spendable(bob, bobNote, tree), emptySpend()],
+          outputs: [outputOf(0n, 0n, 0n), outputOf(0n, 0n, 0n)],
+          ciphertexts: ["0x", "0x"],
+          publicAmount: bobNote.value,
+          recipient: payer,
+        });
+        expect.fail("expected BadPoi");
+      } catch (error: unknown) {
+        expect(String(error)).to.match(/BadPoi|custom program error/i);
+      }
+
+      const change = aliceNote.value / 2n;
+      const rest = aliceNote.value - change;
+      const changeNote = outputOf(change, alice.npk, randomBlinding());
+      const restNote = outputOf(rest, alice.npk, randomBlinding());
+      await submitTransact({
+        program,
+        payer,
+        root: tree.tree(aliceNote.treeNumber).path(aliceNote.index).root,
+        token: 0n,
+        inputs: [await spendable(alice, aliceNote, tree), emptySpend()],
+        outputs: [changeNote, restNote],
+        ciphertexts: [
+          encryptNote({ value: change, blinding: changeNote.blinding, token: 0n }, alice.viewingPublic),
+          encryptNote({ value: rest, blinding: restNote.blinding, token: 0n }, alice.viewingPublic),
+        ],
+      });
+
+      const afterPrivate = await scan(program, alice);
+      const spendNote = afterPrivate[afterPrivate.length - 1];
+      const assoc2 = new NoteTree(await getHasher());
+      assoc2.insert(spendNote.commitment);
+      const path2 = assoc2.path(0);
+      await program.methods.setInnocenceRoot([...be32(path2.root)]).accounts({ payer }).rpc();
+      await submitProveInnocence({
+        program,
+        payer,
+        request: {
+          innocenceRoot: path2.root,
+          value: spendNote.value,
+          npk: alice.npk,
+          blinding: spendNote.blinding,
+          token: spendNote.token,
+          spendingKey: alice.spendingKey,
+          siblings: path2.siblings,
+          indices: path2.indices,
+        },
+      });
+      const latestTree = await loadTree(program);
+      await submitTransact({
+        program,
+        payer,
+        root: latestTree.tree(spendNote.treeNumber).path(spendNote.index).root,
+        token: 0n,
+        inputs: [await spendable(alice, spendNote, latestTree), emptySpend()],
+        outputs: [outputOf(0n, 0n, 0n), outputOf(0n, 0n, 0n)],
+        ciphertexts: ["0x", "0x"],
+        publicAmount: spendNote.value,
+        recipient: payer,
+      });
+    } finally {
+      await program.methods.setPoiRequired(false).accounts({ payer }).rpc();
+    }
   });
 });
 

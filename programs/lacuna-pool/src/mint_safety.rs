@@ -1,4 +1,5 @@
 use crate::error::LacunaError;
+use crate::state::FreezeAllow;
 use anchor_lang::prelude::*;
 use anchor_spl::token_interface::Mint;
 use spl_token_2022::extension::{BaseStateWithExtensions, ExtensionType, StateWithExtensions};
@@ -38,6 +39,42 @@ pub fn assert_mint_safe(mint: &InterfaceAccount<Mint>) -> Result<()> {
         );
     }
     reject_unknown_blocked(&data)
+}
+
+/// Classic SPL freeze_authority is not a Token-2022 extension. Reject it unless the owner
+/// listed this mint. An allowlisted issuer can still freeze the vault and lock notes.
+pub fn assert_freeze_allowed(
+    mint: &InterfaceAccount<Mint>,
+    allow: Option<&Account<FreezeAllow>>,
+) -> Result<()> {
+    if mint.freeze_authority.is_none() {
+        return Ok(());
+    }
+    let allow = allow.ok_or_else(|| error!(LacunaError::BadMint))?;
+    require!(allow.mint == mint.key(), LacunaError::BadMint);
+    let (expected, _) = Pubkey::find_program_address(
+        &[crate::constants::SEED_FREEZE, mint.key().as_ref()],
+        &crate::ID,
+    );
+    require_keys_eq!(allow.key(), expected, LacunaError::BadMint);
+    Ok(())
+}
+
+pub fn assert_freeze_remaining(mint: &InterfaceAccount<Mint>, remaining: &[AccountInfo]) -> Result<()> {
+    if mint.freeze_authority.is_none() {
+        return Ok(());
+    }
+    let (expected, _) = Pubkey::find_program_address(
+        &[crate::constants::SEED_FREEZE, mint.key().as_ref()],
+        &crate::ID,
+    );
+    let listed = remaining.iter().any(|account| {
+        account.key == &expected
+            && account.owner == &crate::ID
+            && account.data_len() >= FreezeAllow::SIZE
+    });
+    require!(listed, LacunaError::BadMint);
+    Ok(())
 }
 
 /// Swap hop and refund cannot price a withheld transfer fee. Refuse those mints for swaps only.

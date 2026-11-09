@@ -15,6 +15,8 @@ pub const PROOF_B_SIZE: usize = 128;
 pub const PROOF_C_SIZE: usize = 64;
 pub const PUBLIC_INPUTS: usize = 17;
 pub const PROOF_BUFFER_SIZE: usize = PROOF_A_SIZE + PROOF_B_SIZE + PROOF_C_SIZE + PUBLIC_INPUTS * 32;
+pub const POI_PUBLIC_INPUTS: usize = 2;
+pub const POI_PROOF_SIZE: usize = PROOF_A_SIZE + PROOF_B_SIZE + PROOF_C_SIZE + POI_PUBLIC_INPUTS * 32;
 
 pub const SEED_CONFIG: &[u8] = b"config";
 pub const SEED_VAULT: &[u8] = b"vault";
@@ -26,6 +28,8 @@ pub const SEED_ROOT: &[u8] = b"root";
 pub const SEED_NOTE: &[u8] = b"note";
 pub const SEED_BUFFER: &[u8] = b"buffer";
 pub const SEED_ESCROW: &[u8] = b"escrow";
+pub const SEED_FREEZE: &[u8] = b"freeze_ok";
+pub const SEED_POI_OK: &[u8] = b"poi_ok";
 
 /// BN254 scalar field, big-endian.
 pub const FIELD: [u8; 32] = [

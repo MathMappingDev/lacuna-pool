@@ -34,7 +34,7 @@ The owner can pause deposits, private sends, and swaps. Withdrawals stay open un
 
 ## Tokens
 
-Native SOL is token id `0`. Every mint is `keccak256(mint) % FIELD` (rejected if that is 0). Anyone's first shield opens the vault. Mints with a transfer hook, permanent delegate, default-frozen accounts, non-transferable, pausable, mint-close, or confidential-transfer extension are refused. Token-2022 transfer fees are allowed: the note is for the amount the vault actually received, minus the protocol fee.
+Native SOL is token id `0`. Every mint is `keccak256(mint) % FIELD` (rejected if that is 0). Anyone's first shield opens the vault. Mints with a freeze authority are refused unless the owner listed them (`allow_freeze`). Circle USDC and Tether USDT need that listing; those issuers can still freeze the vault ATA and lock every note in that token. Warn before deposit. Mints with a transfer hook, permanent delegate, default-frozen accounts, non-transferable, pausable, mint-close, or confidential-transfer extension are refused. NFTs must be supply 1 with minting disabled. Token-2022 transfer fees are allowed on shield: the note is for the amount the vault actually received, minus the protocol fee. Swap leftover input is credited to the treasury, not left unaccounted. Vault token accounts must be the vault's associated token account.
 
 ## Layout
 
@@ -58,7 +58,15 @@ anchor build
 anchor test
 ```
 
-Do not rebuild `circuits/transact.circom` unless you also replace the verifying key in `programs/lacuna-pool/src/verifying_key.rs`.
+Do not rebuild `circuits/transact.circom` unless you also replace the verifying key in `programs/lacuna-pool/src/verifying_key.rs`. Same for `circuits/innocence.circom` and `programs/lacuna-pool/src/verifying_key_innocence.rs`.
+
+## Proof of innocence
+
+The transact circuit already proves a note is in the pool. Proof of innocence is a second Groth16 circuit: the same spent note (via its nullifier) sits in an **association set** of allowed commitments. The owner publishes that set's Merkle root with `set_innocence_root`. Anyone who holds the note opening can call `prove_innocence`; a successful proof writes a `poi_ok` PDA bound to `(nullifier, current root)`.
+
+`set_poi_required(true)` then refuses a **public unshield** unless those markers are present. Private sends do not need a proof. Swaps are not gated (the prepare transaction is already at Solana's 1232-byte limit). If the owner publishes a new root, old markers stop matching; the holder proves again against the new set.
+
+The association set is off-chain. The program only stores the root and the markers. An empty set plus `poi_required` bricks withdrawals — publish a real root first. The proving key is a single-machine setup, same as transact.
 
 ## Deploy on Devnet
 

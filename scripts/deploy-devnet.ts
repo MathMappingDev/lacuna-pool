@@ -1,6 +1,7 @@
-import { execSync } from "child_process";
+import { execFileSync } from "child_process";
 import { existsSync, mkdirSync, readFileSync, writeFileSync, copyFileSync } from "fs";
-import { join } from "path";
+import { tmpdir } from "os";
+import { basename, join } from "path";
 import * as anchor from "@coral-xyz/anchor";
 import { Connection, Keypair, LAMPORTS_PER_SOL, PublicKey, SystemProgram } from "@solana/web3.js";
 import { getHasher } from "../sdk/src/poseidon";
@@ -9,6 +10,7 @@ import { configPda, programDataPda, relayPda, treePda, vaultPda } from "../sdk/s
 
 const ROOT = join(__dirname, "..");
 const KEY_PATH = join(ROOT, "deployments/devnet-keypair.json");
+const STAGE = join(tmpdir(), "lacuna-devnet-deploy");
 const RPC = process.env.SOLANA_RPC_URL || "https://api.devnet.solana.com";
 const IDS = JSON.parse(readFileSync(join(ROOT, "scripts/program-ids.json"), "utf8")) as {
   lacuna_pool: string;
@@ -46,10 +48,17 @@ function copyBuilt(name: string) {
   if (!existsSync(to)) throw new Error(`Missing ${to}. Build with cargo-build-sbf --tools-version v1.48.`);
 }
 
-function solana(args: string, deployer: Keypair) {
+function stage(src: string) {
+  mkdirSync(STAGE, { recursive: true });
+  const dest = join(STAGE, basename(src));
+  copyFileSync(src, dest);
+  return dest;
+}
+
+function solana(args: string[], deployer: Keypair) {
   const solanaBin = `${process.env.HOME}/.local/share/solana/install/active_release/bin/solana`;
-  execSync(`${solanaBin} ${args} --url ${RPC} --keypair ${KEY_PATH}`, {
-    cwd: ROOT,
+  execFileSync(solanaBin, [...args, "--url", RPC, "--keypair", stage(KEY_PATH)], {
+    cwd: STAGE,
     stdio: "inherit",
     env: process.env,
   });
@@ -120,22 +129,40 @@ async function main() {
   }
   for (const name of ["lacuna_pool", "lacuna_relay", "dummy_amm"]) copyBuilt(name);
   solana(
-    `program deploy ${join(ROOT, "target/deploy/lacuna_pool.so")} --program-id ${join(ROOT, "deployments/lacuna_pool-keypair.json")}`,
+    [
+      "program",
+      "deploy",
+      stage(join(ROOT, "target/deploy/lacuna_pool.so")),
+      "--program-id",
+      stage(join(ROOT, "deployments/lacuna_pool-keypair.json")),
+    ],
     deployer,
   );
   solana(
-    `program deploy ${join(ROOT, "target/deploy/lacuna_relay.so")} --program-id ${join(ROOT, "deployments/lacuna_relay-keypair.json")}`,
+    [
+      "program",
+      "deploy",
+      stage(join(ROOT, "target/deploy/lacuna_relay.so")),
+      "--program-id",
+      stage(join(ROOT, "deployments/lacuna_relay-keypair.json")),
+    ],
     deployer,
   );
   solana(
-    `program deploy ${join(ROOT, "target/deploy/dummy_amm.so")} --program-id ${join(ROOT, "deployments/dummy_amm-keypair.json")}`,
+    [
+      "program",
+      "deploy",
+      stage(join(ROOT, "target/deploy/dummy_amm.so")),
+      "--program-id",
+      stage(join(ROOT, "deployments/dummy_amm-keypair.json")),
+    ],
     deployer,
   );
   await initialize(connection, deployer);
   const freeze = process.env.LACUNA_FREEZE_UPGRADE === "1";
   if (freeze) {
     for (const name of ["lacuna_pool", "lacuna_relay", "dummy_amm"]) {
-      solana(`program set-upgrade-authority ${IDS[name as keyof typeof IDS]} --final`, deployer);
+      solana(["program", "set-upgrade-authority", IDS[name as keyof typeof IDS], "--final"], deployer);
     }
   }
   const out = writeStatus({

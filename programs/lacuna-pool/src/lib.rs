@@ -5,7 +5,7 @@ use anchor_lang::solana_program::{
     program::invoke_signed,
 };
 use anchor_lang::system_program;
-use anchor_spl::associated_token::AssociatedToken;
+use anchor_spl::associated_token::{self, AssociatedToken};
 use anchor_spl::token_interface::{self, CloseAccount, Mint, TokenAccount, TokenInterface, TransferChecked};
 
 pub mod constants;
@@ -17,13 +17,16 @@ pub mod pda;
 pub mod state;
 pub mod verify;
 pub mod verifying_key;
+pub mod verifying_key_innocence;
 
 use constants::*;
 use error::LacunaError;
 use field::*;
-use mint_safety::{assert_mint_no_transfer_fee, assert_mint_safe};
+use mint_safety::{
+    assert_freeze_allowed, assert_freeze_remaining, assert_mint_no_transfer_fee, assert_mint_safe,
+};
 use state::*;
-use verify::{parse_proof, verify_proof};
+use verify::{parse_poi_proof, parse_proof, verify_poi, verify_proof};
 
 declare_id!("2JNUVMq3Qg3DM5SUFDXXaW1zjxDUkt8WMNtMAwJmJPiH");
 
@@ -56,6 +59,8 @@ pub mod lacuna_pool {
         config.exit_pause_until = 0;
         config.last_exit_pause = 0;
         config.refund_delay_slots = DEFAULT_REFUND_DELAY_SLOTS;
+        config.innocence_root = [0u8; 32];
+        config.poi_required = false;
 
         let tree = &mut ctx.accounts.tree;
         tree.tree_number = 0;
@@ -176,6 +181,60 @@ pub mod lacuna_pool {
         Ok(())
     }
 
+    pub fn allow_freeze(ctx: Context<AllowFreeze>) -> Result<()> {
+        require!(ctx.accounts.payer.key() == ctx.accounts.config.owner, LacunaError::NotOwner);
+        require!(ctx.accounts.mint.freeze_authority.is_some(), LacunaError::BadMint);
+        ctx.accounts.freeze_allow.mint = ctx.accounts.mint.key();
+        ctx.accounts.freeze_allow.bump = ctx.bumps.freeze_allow;
+        Ok(())
+    }
+
+    pub fn revoke_freeze(ctx: Context<RevokeFreeze>) -> Result<()> {
+        require!(ctx.accounts.payer.key() == ctx.accounts.config.owner, LacunaError::NotOwner);
+        Ok(())
+    }
+
+    pub fn set_innocence_root(ctx: Context<Admin>, root: [u8; 32]) -> Result<()> {
+        require!(ctx.accounts.payer.key() == ctx.accounts.config.owner, LacunaError::NotOwner);
+        require!(!is_zero(&root) && lt_field(&root), LacunaError::BadValue);
+        ctx.accounts.config.innocence_root = root;
+        Ok(())
+    }
+
+    pub fn set_poi_required(ctx: Context<Admin>, required: bool) -> Result<()> {
+        require!(ctx.accounts.payer.key() == ctx.accounts.config.owner, LacunaError::NotOwner);
+        if required {
+            require!(
+                !is_zero(&ctx.accounts.config.innocence_root),
+                LacunaError::BadPoi
+            );
+        }
+        ctx.accounts.config.poi_required = required;
+        Ok(())
+    }
+
+    pub fn prove_innocence(
+        ctx: Context<ProveInnocence>,
+        nullifier: [u8; 32],
+        packed: Vec<u8>,
+    ) -> Result<()> {
+        require!(
+            !is_zero(&ctx.accounts.config.innocence_root),
+            LacunaError::BadPoi
+        );
+        require!(!is_zero(&nullifier) && lt_field(&nullifier), LacunaError::BadValue);
+        require!(packed.len() == POI_PROOF_SIZE, LacunaError::BadBuffer);
+        let parsed = parse_poi_proof(&packed)?;
+        require!(
+            parsed.public_inputs[0] == ctx.accounts.config.innocence_root,
+            LacunaError::BadPoi
+        );
+        require!(parsed.public_inputs[1] == nullifier, LacunaError::BadPoi);
+        verify_poi(&parsed)?;
+        ctx.accounts.poi_ok.bump = ctx.bumps.poi_ok;
+        Ok(())
+    }
+
     pub fn pause_exits(ctx: Context<Admin>, seconds: i64) -> Result<()> {
         require!(ctx.accounts.payer.key() == ctx.accounts.config.owner, LacunaError::NotOwner);
         require!(seconds > 0 && seconds <= MAX_EXIT_PAUSE_SECS, LacunaError::BadValue);
@@ -267,6 +326,13 @@ pub mod lacuna_pool {
         );
         require!(token_id == mint_field(&ctx.accounts.mint.key())?, LacunaError::BadValue);
         assert_mint_safe(&ctx.accounts.mint)?;
+        assert_freeze_allowed(&ctx.accounts.mint, ctx.accounts.freeze_allow.as_ref())?;
+        require_vault_ata(
+            &ctx.accounts.vault.key(),
+            &ctx.accounts.mint.key(),
+            &ctx.accounts.token_program.key(),
+            &ctx.accounts.vault_ata,
+        )?;
         let before = ctx.accounts.vault_ata.amount;
         token_interface::transfer_checked(
             CpiContext::new(
@@ -338,8 +404,16 @@ pub mod lacuna_pool {
         require!(amount == 1, LacunaError::BadValue);
         require!(ctx.accounts.mint.decimals == 0, LacunaError::BadValue);
         assert_mint_safe(&ctx.accounts.mint)?;
+        assert_freeze_allowed(&ctx.accounts.mint, ctx.accounts.freeze_allow.as_ref())?;
+        require!(ctx.accounts.mint.mint_authority.is_none(), LacunaError::BadMint);
         require!(ctx.accounts.mint.supply == 1, LacunaError::BadValue);
         require!(token_id == mint_field(&ctx.accounts.mint.key())?, LacunaError::BadValue);
+        require_vault_ata(
+            &ctx.accounts.vault.key(),
+            &ctx.accounts.mint.key(),
+            &ctx.accounts.token_program.key(),
+            &ctx.accounts.vault_ata,
+        )?;
         let before = ctx.accounts.vault_ata.amount;
         token_interface::transfer_checked(
             CpiContext::new(
@@ -408,6 +482,23 @@ pub mod lacuna_pool {
     }
 
     pub fn transact(mut ctx: Context<Transact>, expected_index: u64) -> Result<()> {
+        require!(
+            ctx.accounts.proof.filled as usize >= PROOF_BUFFER_SIZE,
+            LacunaError::BadBuffer
+        );
+        let parsed = parse_proof(&ctx.accounts.proof.payload)?;
+        let amount0 = field_u128(&parsed.public_inputs[5])?;
+        let amount1 = field_u128(&parsed.public_inputs[6])?;
+        let relay_fee = field_u128(&parsed.public_inputs[11])?;
+        if amount0 > 0 || amount1 > 0 || relay_fee > 0 {
+            require_poi(
+                &ctx.accounts.config,
+                ctx.remaining_accounts,
+                &parsed.public_inputs[1],
+                &parsed.public_inputs[2],
+                ctx.program_id,
+            )?;
+        }
         run_transact(&mut ctx.accounts, ctx.program_id, expected_index, false)?;
         Ok(())
     }
@@ -449,6 +540,8 @@ pub mod lacuna_pool {
         );
         assert_mint_safe(&ctx.accounts.mint_in)?;
         assert_mint_safe(&ctx.accounts.mint_out)?;
+        assert_freeze_remaining(&ctx.accounts.mint_in, ctx.remaining_accounts)?;
+        assert_freeze_remaining(&ctx.accounts.mint_out, ctx.remaining_accounts)?;
         assert_mint_no_transfer_fee(&ctx.accounts.mint_in)?;
         assert_mint_no_transfer_fee(&ctx.accounts.mint_out)?;
         require!(ctx.accounts.escrow_ata.amount == 0, LacunaError::BadSwap);
@@ -541,16 +634,18 @@ pub mod lacuna_pool {
                 && ctx.accounts.escrow_ata.mint == escrow.mint_in,
             LacunaError::BadSwap
         );
-        require!(
-            ctx.accounts.vault_ata_out.owner == ctx.accounts.config.vault
-                && ctx.accounts.vault_ata_out.mint == escrow.mint_out,
-            LacunaError::BadSwap
-        );
-        require!(
-            ctx.accounts.vault_ata_in.owner == ctx.accounts.config.vault
-                && ctx.accounts.vault_ata_in.mint == escrow.mint_in,
-            LacunaError::BadSwap
-        );
+        require_vault_ata(
+            &ctx.accounts.config.vault,
+            &escrow.mint_out,
+            &ctx.accounts.token_program.key(),
+            &ctx.accounts.vault_ata_out,
+        )?;
+        require_vault_ata(
+            &ctx.accounts.config.vault,
+            &escrow.mint_in,
+            &ctx.accounts.token_program.key(),
+            &ctx.accounts.vault_ata_in,
+        )?;
         require!(hop_data.len() >= 8, LacunaError::BadSwap);
         reject_extra_escrow_token_accounts(
             ctx.remaining_accounts,
@@ -597,6 +692,12 @@ pub mod lacuna_pool {
                 ctx.accounts.mint_in.decimals,
             )?;
             ctx.accounts.escrow_ata.reload()?;
+            ctx.accounts.token_state_in.fee_balance = ctx
+                .accounts
+                .token_state_in
+                .fee_balance
+                .checked_add(leftover as u128)
+                .ok_or(LacunaError::BadValue)?;
         }
         require!(ctx.accounts.escrow_ata.amount == 0, LacunaError::BadSwap);
         let gained = ctx
@@ -660,11 +761,12 @@ pub mod lacuna_pool {
                 && ctx.accounts.escrow_ata.mint == escrow.mint_in,
             LacunaError::BadSwap
         );
-        require!(
-            ctx.accounts.vault_ata.owner == ctx.accounts.config.vault
-                && ctx.accounts.vault_ata.mint == escrow.mint_in,
-            LacunaError::BadSwap
-        );
+        require_vault_ata(
+            &ctx.accounts.config.vault,
+            &escrow.mint_in,
+            &ctx.accounts.token_program.key(),
+            &ctx.accounts.vault_ata,
+        )?;
         let slot = Clock::get()?.slot;
         if slot <= escrow.prepared_slot.saturating_add(ctx.accounts.config.refund_delay_slots) {
             require!(
@@ -801,6 +903,39 @@ struct TransactSignals {
     token0: [u8; 32],
     token1: [u8; 32],
     external: [u8; 32],
+}
+
+fn require_poi<'info>(
+    config: &Config,
+    remaining: &[AccountInfo<'info>],
+    nullifier0: &[u8; 32],
+    nullifier1: &[u8; 32],
+    program_id: &Pubkey,
+) -> Result<()> {
+    if !config.poi_required {
+        return Ok(());
+    }
+    let mut index = 0usize;
+    for nullifier in [nullifier0, nullifier1] {
+        if is_zero(nullifier) {
+            continue;
+        }
+        require!(index < remaining.len(), LacunaError::BadPoi);
+        let expected = Pubkey::find_program_address(
+            &[SEED_POI_OK, nullifier, &config.innocence_root],
+            program_id,
+        )
+        .0;
+        require_keys_eq!(*remaining[index].key, expected, LacunaError::BadPoi);
+        require!(remaining[index].owner == program_id, LacunaError::BadPoi);
+        let data = remaining[index].try_borrow_data()?;
+        require!(
+            data.len() >= Marker::SIZE && &data[..8] == Marker::DISCRIMINATOR,
+            LacunaError::BadPoi
+        );
+        index += 1;
+    }
+    Ok(())
 }
 
 fn run_transact(
@@ -1227,6 +1362,19 @@ fn exit_leg(accounts: &mut Transact, pub_inputs: &[[u8; 32]; PUBLIC_INPUTS], leg
     Ok(())
 }
 
+fn require_vault_ata(
+    vault: &Pubkey,
+    mint: &Pubkey,
+    token_program: &Pubkey,
+    ata: &InterfaceAccount<TokenAccount>,
+) -> Result<()> {
+    require!(ata.mint == *mint, LacunaError::BadValue);
+    require!(ata.owner == *vault, LacunaError::BadValue);
+    let expected = associated_token::get_associated_token_address_with_program_id(vault, mint, token_program);
+    require_keys_eq!(ata.key(), expected, LacunaError::BadValue);
+    Ok(())
+}
+
 fn pay<'info>(
     config: &Config,
     token_state: &TokenState,
@@ -1258,8 +1406,7 @@ fn pay<'info>(
     let mint = mint.as_ref().ok_or(LacunaError::BadValue)?;
     let token_program = token_program.as_ref().ok_or(LacunaError::BadValue)?;
     require!(mint.key() == token_state.mint, LacunaError::BadValue);
-    require!(vault_ata.mint == token_state.mint, LacunaError::BadValue);
-    require!(vault_ata.owner == config.vault, LacunaError::BadValue);
+    require_vault_ata(&config.vault, &mint.key(), &token_program.key(), vault_ata)?;
     require!(destination_ata.mint == token_state.mint, LacunaError::BadValue);
     require!(destination_ata.owner == destination.key(), LacunaError::BadValue);
     let bump = [config.vault_bump];
@@ -1418,6 +1565,58 @@ pub struct Admin<'info> {
 }
 
 #[derive(Accounts)]
+#[instruction(nullifier: [u8; 32])]
+pub struct ProveInnocence<'info> {
+    #[account(mut)]
+    pub payer: Signer<'info>,
+    #[account(seeds = [SEED_CONFIG], bump = config.bump)]
+    pub config: Box<Account<'info, Config>>,
+    #[account(
+        init,
+        payer = payer,
+        space = Marker::SIZE,
+        seeds = [SEED_POI_OK, nullifier.as_ref(), config.innocence_root.as_ref()],
+        bump
+    )]
+    pub poi_ok: Account<'info, Marker>,
+    pub system_program: Program<'info, System>,
+}
+
+#[derive(Accounts)]
+pub struct AllowFreeze<'info> {
+    #[account(mut)]
+    pub payer: Signer<'info>,
+    #[account(mut, seeds = [SEED_CONFIG], bump = config.bump)]
+    pub config: Box<Account<'info, Config>>,
+    pub mint: InterfaceAccount<'info, Mint>,
+    #[account(
+        init,
+        payer = payer,
+        space = FreezeAllow::SIZE,
+        seeds = [SEED_FREEZE, mint.key().as_ref()],
+        bump
+    )]
+    pub freeze_allow: Account<'info, FreezeAllow>,
+    pub system_program: Program<'info, System>,
+}
+
+#[derive(Accounts)]
+pub struct RevokeFreeze<'info> {
+    #[account(mut)]
+    pub payer: Signer<'info>,
+    #[account(seeds = [SEED_CONFIG], bump = config.bump)]
+    pub config: Box<Account<'info, Config>>,
+    pub mint: InterfaceAccount<'info, Mint>,
+    #[account(
+        mut,
+        close = payer,
+        seeds = [SEED_FREEZE, mint.key().as_ref()],
+        bump = freeze_allow.bump
+    )]
+    pub freeze_allow: Account<'info, FreezeAllow>,
+}
+
+#[derive(Accounts)]
 pub struct ShieldSol<'info> {
     #[account(mut)]
     pub payer: Signer<'info>,
@@ -1498,6 +1697,7 @@ pub struct ShieldSpl<'info> {
     pub note: UncheckedAccount<'info>,
     pub token_program: Interface<'info, TokenInterface>,
     pub system_program: Program<'info, System>,
+    pub freeze_allow: Option<Account<'info, FreezeAllow>>,
 }
 
 #[derive(Accounts)]
@@ -1655,9 +1855,19 @@ pub struct SwapExecute<'info> {
         associated_token::token_program = token_program
     )]
     pub escrow_ata: Box<InterfaceAccount<'info, TokenAccount>>,
-    #[account(mut)]
+    #[account(
+        mut,
+        associated_token::mint = mint_in,
+        associated_token::authority = vault,
+        associated_token::token_program = token_program
+    )]
     pub vault_ata_in: Box<InterfaceAccount<'info, TokenAccount>>,
-    #[account(mut)]
+    #[account(
+        mut,
+        associated_token::mint = mint_out,
+        associated_token::authority = vault,
+        associated_token::token_program = token_program
+    )]
     pub vault_ata_out: Box<InterfaceAccount<'info, TokenAccount>>,
     /// CHECK: allowlisted hop
     pub hop_program: UncheckedAccount<'info>,
@@ -1671,6 +1881,8 @@ pub struct SwapExecute<'info> {
     /// CHECK: note record
     #[account(mut)]
     pub note: UncheckedAccount<'info>,
+    #[account(mut, seeds = [SEED_TOKEN, escrow.token_in.as_ref()], bump)]
+    pub token_state_in: Box<Account<'info, TokenState>>,
     #[account(
         init_if_needed,
         payer = payer,
@@ -1714,7 +1926,12 @@ pub struct SwapRefund<'info> {
         associated_token::token_program = token_program
     )]
     pub escrow_ata: Box<InterfaceAccount<'info, TokenAccount>>,
-    #[account(mut)]
+    #[account(
+        mut,
+        associated_token::mint = mint_in,
+        associated_token::authority = vault,
+        associated_token::token_program = token_program
+    )]
     pub vault_ata: Box<InterfaceAccount<'info, TokenAccount>>,
     pub ciphertext: Box<Account<'info, CipherBuffer>>,
     /// CHECK: commitment marker

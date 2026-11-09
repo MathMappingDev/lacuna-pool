@@ -20,10 +20,15 @@ pub struct Config {
     pub exit_pause_until: i64,
     pub last_exit_pause: i64,
     pub refund_delay_slots: u64,
+    /// Root of the owner-published association set of innocent commitments.
+    pub innocence_root: [u8; 32],
+    /// When set, public unshields (not private sends, not swaps) need a PoI marker.
+    pub poi_required: bool,
 }
 
 impl Config {
-    pub const SIZE: usize = 8 + 32 + 32 + 32 + 32 + 2 + 2 + 2 + 8 + 1 + 1 + 1 + 1 + 1 + 8 + 8 + 8;
+    pub const SIZE: usize =
+        8 + 32 + 32 + 32 + 32 + 2 + 2 + 2 + 8 + 1 + 1 + 1 + 1 + 1 + 8 + 8 + 8 + 32 + 1;
 }
 
 #[account]
@@ -97,6 +102,18 @@ pub struct CipherBuffer {
 
 impl CipherBuffer {
     pub const SIZE: usize = 8 + 32 + 4 + MAX_CIPHERTEXT;
+}
+
+/// Owner-approved mint that may keep a freeze authority (USDC, USDT, and similar).
+/// The issuer can still freeze the vault ATA and lock every note in that token.
+#[account]
+pub struct FreezeAllow {
+    pub mint: Pubkey,
+    pub bump: u8,
+}
+
+impl FreezeAllow {
+    pub const SIZE: usize = 8 + 32 + 1;
 }
 
 /// Isolated swap escrow. Holds one input mint until execute or refund.

@@ -49,6 +49,8 @@ export type TransactRequest = {
 
 const wasmPath = path.join(__dirname, "../../circuits/build/transact_js/transact.wasm");
 const zkeyPath = path.join(__dirname, "../../circuits/build/transact_final.zkey");
+const poiWasmPath = path.join(__dirname, "../../circuits/build/innocence_js/innocence.wasm");
+const poiZkeyPath = path.join(__dirname, "../../circuits/build/innocence_final.zkey");
 
 function blankInput(): SpendNote {
   return {
@@ -169,6 +171,48 @@ export async function proveTransact(request: TransactRequest): Promise<ProofCall
   if (signals.length === expected.length + 1 && signals[0] === 1n) signals = signals.slice(1);
   if (signals.length !== expected.length || signals.some((value, index) => value !== expected[index])) {
     throw new Error("The proof public signals do not match this transaction");
+  }
+  const call = JSON.parse(`[${await groth16.exportSolidityCallData(proof.proof, proof.publicSignals)}]`) as [
+    [string, string],
+    [[string, string], [string, string]],
+    [string, string],
+    string[],
+  ];
+  return { pA: call[0], pB: call[1], pC: call[2], pubSignals: call[3] };
+}
+
+export type InnocenceRequest = {
+  innocenceRoot: bigint;
+  value: bigint;
+  npk: bigint;
+  blinding: bigint;
+  token: bigint;
+  spendingKey: bigint;
+  siblings: bigint[];
+  indices: number[];
+};
+
+export async function proveInnocence(request: InnocenceRequest): Promise<ProofCall> {
+  const nullifier = await nullifierOf(
+    request.spendingKey,
+    await commitmentOf(request.value, request.npk, request.blinding, request.token),
+  );
+  const circuitInput = {
+    innocenceRoot: asDec(request.innocenceRoot),
+    nullifier: asDec(nullifier),
+    value: asDec(request.value),
+    npk: asDec(request.npk),
+    blinding: asDec(request.blinding),
+    token: asDec(request.token),
+    spendingKey: asDec(request.spendingKey),
+    siblings: request.siblings.map((value) => asDec(value)),
+    indices: request.indices.map((value) => value.toString()),
+  };
+  const proof = await groth16.fullProve(circuitInput, poiWasmPath, poiZkeyPath);
+  let signals = (proof.publicSignals as string[]).map((value) => BigInt(value));
+  if (signals.length === 3 && signals[0] === 1n) signals = signals.slice(1);
+  if (signals.length !== 2 || signals[0] !== request.innocenceRoot || signals[1] !== nullifier) {
+    throw new Error("The innocence proof public signals do not match this note");
   }
   const call = JSON.parse(`[${await groth16.exportSolidityCallData(proof.proof, proof.publicSignals)}]`) as [
     [string, string],

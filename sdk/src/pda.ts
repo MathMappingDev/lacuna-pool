@@ -61,6 +61,14 @@ export function escrowPda(nullifier0: Buffer, program = POOL_PROGRAM_ID) {
   return pda(program, [Buffer.from("escrow"), nullifier0]);
 }
 
+export function freezeAllowPda(mint: PublicKey, program = POOL_PROGRAM_ID) {
+  return pda(program, [Buffer.from("freeze_ok"), mint.toBuffer()]);
+}
+
+export function poiOkPda(nullifier: Buffer, innocenceRoot: Buffer, program = POOL_PROGRAM_ID) {
+  return pda(program, [Buffer.from("poi_ok"), nullifier, innocenceRoot]);
+}
+
 export function relayPda(program = RELAY_PROGRAM_ID) {
   return pda(program, [Buffer.from("relay")]);
 }

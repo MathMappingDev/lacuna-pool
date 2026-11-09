@@ -3,7 +3,13 @@
   "pool": "2JNUVMq3Qg3DM5SUFDXXaW1zjxDUkt8WMNtMAwJmJPiH",
   "relay": "BGWyueTRXKDyq2j1KbCT1LGYj6kegwEVEUFzbjPqgtA7",
   "dummyAmm": "3t95TV1mKuYTnUdV6snomdNKUG9dBSTMSgVYNVGgoTah",
-  "note": "Send about 2 SOL on Solana Devnet to 3P1AxcwEubVX7SNn94w6KMet45tm7K5CLi4oMnhkZMcR, then run npm run deploy:devnet again. Upgrade authority stays with the deployer. Not audited. Not mainnet.",
-  "status": "awaiting-deployer-funds",
-  "deployer": "3P1AxcwEubVX7SNn94w6KMet45tm7K5CLi4oMnhkZMcR"
+  "note": "Upgrade authority is the deployer. Set LACUNA_FREEZE_UPGRADE=1 to call set-upgrade-authority --final. Not audited. Not mainnet.",
+  "status": "deployed",
+  "deployer": "3P1AxcwEubVX7SNn94w6KMet45tm7K5CLi4oMnhkZMcR",
+  "treasury": "3P1AxcwEubVX7SNn94w6KMet45tm7K5CLi4oMnhkZMcR",
+  "config": "1dbME32Z4GyWDy7dY7DCmSebGgaaHEui3JRSYCm123M",
+  "vault": "969Wv4cyxTUdx94AHxeanttA374MQ4LQ31GPvgkubgJD",
+  "tree": "4BYYhG1MK6As1e5aCZbkmbVt7AFJLfkt955mK2tFh6c4",
+  "relayPda": "FLFf9yjQk65N4JKSvrHBzoaHAf1mfPKsmaEvVgauvZKG",
+  "upgradeAuthority": "deployer"
 }

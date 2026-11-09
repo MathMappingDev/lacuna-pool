@@ -28,7 +28,7 @@ function parseHex(value: string): bigint {
   return BigInt(value);
 }
 
-export function packProof(proof: ProofCall): Buffer {
+function packGroth16(proof: ProofCall, signalCount: number): Buffer {
   const ax = parseHex(proof.pA[0]);
   const ay = parseHex(proof.pA[1]);
   const negAy = (BN254_Q - (ay % BN254_Q)) % BN254_Q;
@@ -41,9 +41,19 @@ export function packProof(proof: ProofCall): Buffer {
   ]);
   const c = Buffer.concat([be32(parseHex(proof.pC[0])), be32(parseHex(proof.pC[1]))]);
   let signals = proof.pubSignals.map((value) => BigInt(value));
-  if (signals.length === 18 && signals[0] === 1n) signals = signals.slice(1);
-  if (signals.length !== 17) throw new Error("Proof must carry 17 public signals");
+  if (signals.length === signalCount + 1 && signals[0] === 1n) signals = signals.slice(1);
+  if (signals.length !== signalCount) {
+    throw new Error(`Proof must carry ${signalCount} public signals`);
+  }
   return Buffer.concat([a, b, c, ...signals.map(be32)]);
+}
+
+export function packProof(proof: ProofCall): Buffer {
+  return packGroth16(proof, 17);
+}
+
+export function packPoiProof(proof: ProofCall): Buffer {
+  return packGroth16(proof, 2);
 }
 
 export function hexBytes(hex: string): Buffer {

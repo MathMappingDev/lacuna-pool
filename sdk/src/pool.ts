@@ -12,7 +12,7 @@ import {
   TOKEN_PROGRAM_ID,
 } from "@solana/spl-token";
 import { FEE_BPS, minProtocolFee, splitGross } from "./constants";
-import { be32, ciphertextHash, hexBytes, packProof, pubkeyField } from "./encoding";
+import { be32, ciphertextHash, hexBytes, packPoiProof, packProof, pubkeyField } from "./encoding";
 import type { LacunaKeys } from "./keys";
 import { decryptNote, encryptNote, type NoteBody } from "./note";
 import { commitmentOf, hash2, nullifierOf } from "./poseidon";
@@ -20,9 +20,11 @@ import {
   cipherBufferPda,
   commitmentPda,
   configPda,
+  freezeAllowPda,
   nativeTokenId,
   notePda,
   nullifierPda,
+  poiOkPda,
   proofBufferPda,
   rootPda,
   tokenPda,
@@ -31,7 +33,9 @@ import {
 } from "./pda";
 import {
   emptySpend,
+  proveInnocence,
   proveTransact,
+  type InnocenceRequest,
   type OutputNote,
   type ProofCall,
   type SpendNote,
@@ -396,6 +400,21 @@ export async function shieldToken(input: {
   );
   const payerAta = getAssociatedTokenAddressSync(input.mint, input.payer, false, tokenProgram);
   const vaultAta = getAssociatedTokenAddressSync(input.mint, vault, true, tokenProgram);
+  let freezeAllow: PublicKey | null = null;
+  try {
+    const mintInfo = await getMint(
+      input.program.provider.connection,
+      input.mint,
+      undefined,
+      tokenProgram,
+    );
+    if (mintInfo.freezeAuthority) {
+      const [listed] = freezeAllowPda(input.mint);
+      if (await input.program.provider.connection.getAccountInfo(listed)) freezeAllow = listed;
+    }
+  } catch {
+    // Mint lookup failed; the program rejects an unlisted freeze authority.
+  }
   return retryInsert(async () => {
     const prepared = await shieldNote({
       program: input.program,
@@ -436,6 +455,7 @@ export async function shieldToken(input: {
         config: configPda()[0],
         tokenProgram,
         systemProgram: SystemProgram.programId,
+        freezeAllow,
       })
       .rpc();
   });
@@ -549,6 +569,19 @@ export async function submitTransact(input: {
       rootAccounts.push(rootPda(toBe32(forest.tree(treeNumber).path(nextIndex).root))[0]);
       nextIndex += 1;
     }
+    const remainingAccounts: { pubkey: PublicKey; isWritable: boolean; isSigner: boolean }[] = [];
+    const innocenceRoot = Buffer.from(config.innocenceRoot as number[]);
+    const poiRoot = BigInt("0x" + innocenceRoot.toString("hex"));
+    if (config.poiRequired && needExit && poiRoot !== 0n) {
+      for (const nf of nullifiers) {
+        if (nf === 0n) continue;
+        remainingAccounts.push({
+          pubkey: poiOkPda(toBe32(nf), innocenceRoot)[0],
+          isWritable: false,
+          isSigner: false,
+        });
+      }
+    }
     const transactAccounts = {
       payer: input.payer,
       config: configPda()[0],
@@ -583,6 +616,7 @@ export async function submitTransact(input: {
     const builder = input.program.methods
       .transact(new BN(startIndex))
       .accounts(transactAccounts as never)
+      .remainingAccounts(remainingAccounts)
       .preInstructions([ComputeBudgetProgram.setComputeUnitLimit({ units: 1_400_000 })]);
     if (input.buildOnly) {
       const transactIx = await builder.instruction();
@@ -608,6 +642,27 @@ function splitExit(
   const recipient = requested === 0n ? { net: 0n, fee: 0n } : splitGross(requested, feeBps);
   const combined = minProtocolFee(recipient.net + relayFee, feeBps);
   return { publicAmount: recipient.net, protocolFee: combined > recipient.fee ? combined : recipient.fee };
+}
+
+export async function submitProveInnocence(input: {
+  program: AnyProgram;
+  payer: PublicKey;
+  request: InnocenceRequest;
+}): Promise<{ signature: string; proof: ProofCall; nullifier: bigint }> {
+  const proof = await proveInnocence(input.request);
+  const packed = packPoiProof(proof);
+  let signals = proof.pubSignals.map((value) => BigInt(value));
+  if (signals.length === 3 && signals[0] === 1n) signals = signals.slice(1);
+  const nullifier = signals[1];
+  const signature = await input.program.methods
+    .proveInnocence([...toBe32(nullifier)], packed)
+    .accounts({
+      payer: input.payer,
+      poiOk: poiOkPda(toBe32(nullifier), toBe32(input.request.innocenceRoot))[0],
+    })
+    .preInstructions([ComputeBudgetProgram.setComputeUnitLimit({ units: 400_000 })])
+    .rpc();
+  return { signature, proof, nullifier };
 }
 
 export { splitExit };

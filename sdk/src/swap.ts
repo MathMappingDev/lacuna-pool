@@ -3,6 +3,7 @@ import { ComputeBudgetProgram, PublicKey, SystemProgram } from "@solana/web3.js"
 import {
   ASSOCIATED_TOKEN_PROGRAM_ID,
   getAssociatedTokenAddressSync,
+  getMint,
   getOrCreateAssociatedTokenAccount,
   TOKEN_PROGRAM_ID,
 } from "@solana/spl-token";
@@ -14,6 +15,7 @@ import {
   cipherBufferPda,
   configPda,
   escrowPda,
+  freezeAllowPda,
   tokenPda,
   treePda,
   vaultPda,
@@ -25,6 +27,21 @@ type AnyProgram = any;
 
 function toBe32(value: bigint): Buffer {
   return be32(value);
+}
+
+async function freezeAllowOf(
+  program: AnyProgram,
+  mint: PublicKey,
+  tokenProgram: PublicKey,
+): Promise<PublicKey | null> {
+  try {
+    const info = await getMint(program.provider.connection, mint, undefined, tokenProgram);
+    if (!info.freezeAuthority) return null;
+    const [listed] = freezeAllowPda(mint);
+    return (await program.provider.connection.getAccountInfo(listed)) ? listed : null;
+  } catch {
+    return null;
+  }
 }
 
 function providerSigner(program: AnyProgram) {
@@ -175,6 +192,16 @@ export async function swapPrepare(input: {
       systemProgram: SystemProgram.programId,
       transact: built.accounts,
     })
+    .remainingAccounts(
+      (
+        await Promise.all([
+          freezeAllowOf(input.pool, input.mintIn, tokenProgram),
+          freezeAllowOf(input.pool, input.mintOut, tokenProgram),
+        ])
+      )
+        .filter((key): key is PublicKey => key !== null)
+        .map((pubkey) => ({ pubkey, isWritable: false, isSigner: false })),
+    )
     .preInstructions([ComputeBudgetProgram.setComputeUnitLimit({ units: 1_400_000 })])
     .rpc();
   return { signature, nullifier0, escrow, outCiphertext, refundCiphertext };
@@ -235,6 +262,7 @@ export async function swapExecute(input: {
       commitment: insert.commitment,
       root: insert.root,
       note: insert.note,
+      tokenStateIn: tokenPda(toBe32(mintField(input.mintIn)))[0],
       tokenStateOut: tokenPda(toBe32(input.tokenIdOut))[0],
       tokenProgram,
       associatedTokenProgram: ASSOCIATED_TOKEN_PROGRAM_ID,

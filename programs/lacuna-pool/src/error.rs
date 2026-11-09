@@ -38,4 +38,6 @@ pub enum LacunaError {
     BadSwap,
     #[msg("Swap output is below min_out")]
     Slippage,
+    #[msg("Proof of innocence is missing or does not match the association set")]
+    BadPoi,
 }
