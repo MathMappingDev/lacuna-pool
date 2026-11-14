@@ -1,3 +1,5 @@
+use anchor_lang::prelude::*;
+
 pub const LEVELS: usize = 16;
 pub const TREE_CAPACITY: u64 = 1 << LEVELS;
 pub const MAX_FEE_BPS: u16 = 100;
@@ -30,6 +32,16 @@ pub const SEED_BUFFER: &[u8] = b"buffer";
 pub const SEED_ESCROW: &[u8] = b"escrow";
 pub const SEED_FREEZE: &[u8] = b"freeze_ok";
 pub const SEED_POI_OK: &[u8] = b"poi_ok";
+pub const POI_ROOT_HISTORY: usize = 8;
+/// Metaplex Token Metadata. Used to recognize a Master Edition mint/freeze authority.
+pub const TOKEN_METADATA_PROGRAM_ID: Pubkey =
+    pubkey!("metaqbxxUerdq28cj1RbAWkYQm3ybzjb6a8bt518x1s");
+
+/// Turning the gate on, or replacing the association root, waits this long.
+#[cfg(feature = "short-poi-delay")]
+pub const POI_CHANGE_DELAY_SECS: i64 = 1;
+#[cfg(not(feature = "short-poi-delay"))]
+pub const POI_CHANGE_DELAY_SECS: i64 = 3 * 24 * 60 * 60;
 
 /// BN254 scalar field, big-endian.
 pub const FIELD: [u8; 32] = [

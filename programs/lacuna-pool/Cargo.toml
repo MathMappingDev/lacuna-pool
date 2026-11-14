@@ -18,6 +18,7 @@ no-idl = []
 no-log-ix-name = []
 cpi = ["no-entrypoint"]
 idl-build = ["anchor-lang/idl-build", "anchor-spl/idl-build"]
+short-poi-delay = []
 
 [dependencies]
 anchor-lang = { version = "=0.31.1", features = ["init-if-needed"] }

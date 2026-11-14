@@ -20,7 +20,7 @@ export {
   swapCommitment,
 } from "./encoding";
 export * from "./pda";
-export { closeBuffers, loadTree, outputOf, scan, shieldNft, shieldSol, shieldToken, spendable, submitProveInnocence, submitTransact } from "./pool";
+export { applyPoi, closeBuffers, closePoiOk, loadTree, outputOf, poiRemainingAccounts, scan, shieldNft, shieldSol, shieldToken, spendable, submitProveInnocence, submitTransact } from "./pool";
 export type { ScannedNote, Submitted, TransactOpts } from "./pool";
 export { swapExecute, swapPrepare, swapRefund } from "./swap";
 export type { SwapHop } from "./swap";

@@ -40,4 +40,6 @@ pub enum LacunaError {
     Slippage,
     #[msg("Proof of innocence is missing or does not match the association set")]
     BadPoi,
+    #[msg("This change is still in its timelock")]
+    Timelock,
 }

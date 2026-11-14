@@ -570,17 +570,8 @@ export async function submitTransact(input: {
       nextIndex += 1;
     }
     const remainingAccounts: { pubkey: PublicKey; isWritable: boolean; isSigner: boolean }[] = [];
-    const innocenceRoot = Buffer.from(config.innocenceRoot as number[]);
-    const poiRoot = BigInt("0x" + innocenceRoot.toString("hex"));
-    if (config.poiRequired && needExit && poiRoot !== 0n) {
-      for (const nf of nullifiers) {
-        if (nf === 0n) continue;
-        remainingAccounts.push({
-          pubkey: poiOkPda(toBe32(nf), innocenceRoot)[0],
-          isWritable: false,
-          isSigner: false,
-        });
-      }
+    if (config.poiRequired && (first.publicAmount > 0n || second.publicAmount > 0n)) {
+      remainingAccounts.push(...(await poiRemainingAccounts(input.program, config, nullifiers)));
     }
     const transactAccounts = {
       payer: input.payer,
@@ -644,24 +635,78 @@ function splitExit(
   return { publicAmount: recipient.net, protocolFee: combined > recipient.fee ? combined : recipient.fee };
 }
 
+export async function poiRemainingAccounts(
+  program: AnyProgram,
+  config: { innocenceRoot: number[]; innocenceHistory?: number[][] },
+  nullifiers: bigint[],
+): Promise<{ pubkey: PublicKey; isWritable: boolean; isSigner: boolean }[]> {
+  const roots = [Buffer.from(config.innocenceRoot as number[])];
+  for (const item of config.innocenceHistory ?? []) {
+    const buf = Buffer.from(item);
+    if (buf.some((byte) => byte !== 0)) roots.push(buf);
+  }
+  const remaining: { pubkey: PublicKey; isWritable: boolean; isSigner: boolean }[] = [];
+  for (const nf of nullifiers) {
+    if (nf === 0n) continue;
+    for (const root of roots) {
+      const [pda] = poiOkPda(toBe32(nf), root);
+      if (await program.provider.connection.getAccountInfo(pda)) {
+        remaining.push({ pubkey: pda, isWritable: false, isSigner: false });
+        break;
+      }
+    }
+  }
+  return remaining;
+}
+
+export async function applyPoi(input: { program: AnyProgram; payer: PublicKey }): Promise<string> {
+  return input.program.methods.applyPoi().accounts({ payer: input.payer }).rpc();
+}
+
+export async function closePoiOk(input: {
+  program: AnyProgram;
+  payer: PublicKey;
+  nullifier: bigint;
+  root: bigint;
+}): Promise<string> {
+  return input.program.methods
+    .closePoiOk([...toBe32(input.root)], [...toBe32(input.nullifier)])
+    .accounts({
+      payer: input.payer,
+      poiOk: poiOkPda(toBe32(input.nullifier), toBe32(input.root))[0],
+    })
+    .rpc();
+}
+
 export async function submitProveInnocence(input: {
   program: AnyProgram;
   payer: PublicKey;
   request: InnocenceRequest;
-}): Promise<{ signature: string; proof: ProofCall; nullifier: bigint }> {
+  buildOnly?: boolean;
+}): Promise<{
+  signature: string;
+  proof: ProofCall;
+  nullifier: bigint;
+  instruction?: import("@solana/web3.js").TransactionInstruction;
+}> {
   const proof = await proveInnocence(input.request);
   const packed = packPoiProof(proof);
   let signals = proof.pubSignals.map((value) => BigInt(value));
   if (signals.length === 3 && signals[0] === 1n) signals = signals.slice(1);
   const nullifier = signals[1];
-  const signature = await input.program.methods
-    .proveInnocence([...toBe32(nullifier)], packed)
+  const root = toBe32(input.request.innocenceRoot);
+  const builder = input.program.methods
+    .proveInnocence([...toBe32(nullifier)], [...root], packed)
     .accounts({
       payer: input.payer,
-      poiOk: poiOkPda(toBe32(nullifier), toBe32(input.request.innocenceRoot))[0],
+      poiOk: poiOkPda(toBe32(nullifier), root)[0],
     })
-    .preInstructions([ComputeBudgetProgram.setComputeUnitLimit({ units: 400_000 })])
-    .rpc();
+    .preInstructions([ComputeBudgetProgram.setComputeUnitLimit({ units: 400_000 })]);
+  if (input.buildOnly) {
+    const instruction = await builder.instruction();
+    return { signature: "", proof, nullifier, instruction };
+  }
+  const signature = await builder.rpc();
   return { signature, proof, nullifier };
 }
 

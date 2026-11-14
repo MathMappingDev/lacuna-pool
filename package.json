@@ -4,7 +4,7 @@
   "private": true,
   "description": "Lacuna privacy pool on Solana",
   "scripts": {
-    "test": "anchor test",
+    "test": "env -u CARGO_TARGET_DIR anchor build && env -u CARGO_TARGET_DIR cargo-build-sbf --manifest-path programs/lacuna-pool/Cargo.toml --features short-poi-delay --tools-version v1.48 && rm -rf .anchor/test-ledger test-ledger && env -u CARGO_TARGET_DIR anchor test --skip-build",
     "build": "anchor build",
     "deploy:devnet": "ts-node --compiler-options '{\"module\":\"commonjs\"}' scripts/deploy-devnet.ts"
   },

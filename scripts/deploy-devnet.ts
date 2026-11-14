@@ -1,5 +1,5 @@
 import { execFileSync } from "child_process";
-import { existsSync, mkdirSync, readFileSync, writeFileSync, copyFileSync } from "fs";
+import { existsSync, mkdirSync, readFileSync, writeFileSync, copyFileSync, rmSync } from "fs";
 import { tmpdir } from "os";
 import { basename, join } from "path";
 import * as anchor from "@coral-xyz/anchor";
@@ -57,11 +57,16 @@ function stage(src: string) {
 
 function solana(args: string[], deployer: Keypair) {
   const solanaBin = `${process.env.HOME}/.local/share/solana/install/active_release/bin/solana`;
-  execFileSync(solanaBin, [...args, "--url", RPC, "--keypair", stage(KEY_PATH)], {
-    cwd: STAGE,
-    stdio: "inherit",
-    env: process.env,
-  });
+  const key = stage(KEY_PATH);
+  try {
+    execFileSync(solanaBin, [...args, "--url", RPC, "--keypair", key], {
+      cwd: STAGE,
+      stdio: "inherit",
+      env: process.env,
+    });
+  } finally {
+    rmSync(key, { force: true });
+  }
   void deployer;
 }
 
@@ -178,6 +183,7 @@ async function main() {
       ? "Upgrade authority is frozen. Not audited. Not mainnet."
       : "Upgrade authority is the deployer. Set LACUNA_FREEZE_UPGRADE=1 to call set-upgrade-authority --final. Not audited. Not mainnet.",
   });
+  rmSync(STAGE, { recursive: true, force: true });
   console.log(JSON.stringify(out, null, 2));
 }
 

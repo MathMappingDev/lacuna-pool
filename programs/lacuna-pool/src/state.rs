@@ -1,4 +1,4 @@
-use crate::constants::{LEVELS, MAX_CIPHERTEXT};
+use crate::constants::{LEVELS, MAX_CIPHERTEXT, POI_ROOT_HISTORY};
 use anchor_lang::prelude::*;
 
 #[account]
@@ -20,15 +20,25 @@ pub struct Config {
     pub exit_pause_until: i64,
     pub last_exit_pause: i64,
     pub refund_delay_slots: u64,
-    /// Root of the owner-published association set of innocent commitments.
+    /// Live association-set root. Markers for this root and `innocence_history` are accepted.
     pub innocence_root: [u8; 32],
-    /// When set, public unshields (not private sends, not swaps) need a PoI marker.
+    /// When set, public unshields and swap prepares need a PoI marker.
     pub poi_required: bool,
+    pub pending_innocence_root: [u8; 32],
+    pub pending_poi_required: bool,
+    pub poi_pending: bool,
+    pub poi_eta: i64,
+    pub innocence_history: [[u8; 32]; POI_ROOT_HISTORY],
 }
 
 impl Config {
     pub const SIZE: usize =
-        8 + 32 + 32 + 32 + 32 + 2 + 2 + 2 + 8 + 1 + 1 + 1 + 1 + 1 + 8 + 8 + 8 + 32 + 1;
+        8 + 32 + 32 + 32 + 32 + 2 + 2 + 2 + 8 + 1 + 1 + 1 + 1 + 1 + 8 + 8 + 8 + 32 + 1
+            + 32
+            + 1
+            + 1
+            + 8
+            + 32 * POI_ROOT_HISTORY;
 }
 
 #[account]

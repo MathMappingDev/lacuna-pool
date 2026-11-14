@@ -20,7 +20,7 @@ import {
   treePda,
   vaultPda,
 } from "./pda";
-import { ensureCipher, insertAccounts, submitTransact, type TransactOpts } from "./pool";
+import { ensureCipher, insertAccounts, poiRemainingAccounts, submitTransact, type TransactOpts } from "./pool";
 import type { OutputNote, SpendNote } from "./prover";
 
 type AnyProgram = any;
@@ -193,14 +193,19 @@ export async function swapPrepare(input: {
       transact: built.accounts,
     })
     .remainingAccounts(
-      (
-        await Promise.all([
-          freezeAllowOf(input.pool, input.mintIn, tokenProgram),
-          freezeAllowOf(input.pool, input.mintOut, tokenProgram),
-        ])
-      )
-        .filter((key): key is PublicKey => key !== null)
-        .map((pubkey) => ({ pubkey, isWritable: false, isSigner: false })),
+      [
+        ...(
+          await Promise.all([
+            freezeAllowOf(input.pool, input.mintIn, tokenProgram),
+            freezeAllowOf(input.pool, input.mintOut, tokenProgram),
+          ])
+        )
+          .filter((key): key is PublicKey => key !== null)
+          .map((pubkey) => ({ pubkey, isWritable: false, isSigner: false })),
+        ...(config.poiRequired
+          ? await poiRemainingAccounts(input.pool, config, [nullifier0])
+          : []),
+      ],
     )
     .preInstructions([ComputeBudgetProgram.setComputeUnitLimit({ units: 1_400_000 })])
     .rpc();
@@ -224,9 +229,8 @@ export async function swapExecute(input: {
   const tokenProgram = input.tokenProgram ?? TOKEN_PROGRAM_ID;
   const [escrow] = escrowPda(toBe32(input.nullifier0));
   const escrowAccount = await input.pool.account.swapEscrow.fetch(escrow);
-  const config = await input.pool.account.config.fetch(configPda()[0]);
   const credited = BigInt(escrowAccount.minOut.toString());
-  const net = splitGross(credited, BigInt(config.swapFeeBps)).net;
+  const net = credited;
   const ownerHash = await hash2(input.outNpk, input.outBlinding);
   const commitment = await commitmentOf(net, input.outNpk, input.outBlinding, input.tokenIdOut);
   const cipher = await ensureCipher(input.pool, input.payer, 2, input.outCiphertext);
@@ -294,11 +298,10 @@ export async function swapRefund(input: {
   const tokenProgram = input.tokenProgram ?? TOKEN_PROGRAM_ID;
   const [escrow] = escrowPda(toBe32(input.nullifier0));
   const escrowAccount = await input.pool.account.swapEscrow.fetch(escrow);
-  const config = await input.pool.account.config.fetch(configPda()[0]);
   const escrowAta = getAssociatedTokenAddressSync(input.mintIn, escrow, true, tokenProgram);
   const parkedInfo = await input.pool.provider.connection.getTokenAccountBalance(escrowAta);
   const parked = BigInt(parkedInfo.value.amount);
-  const net = splitGross(parked, BigInt(config.swapFeeBps)).net;
+  const net = parked;
   const commitment = await commitmentOf(
     net,
     input.refundNpk,

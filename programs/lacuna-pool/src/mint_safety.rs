@@ -1,3 +1,4 @@
+use crate::constants::TOKEN_METADATA_PROGRAM_ID;
 use crate::error::LacunaError;
 use crate::state::FreezeAllow;
 use anchor_lang::prelude::*;
@@ -43,11 +44,40 @@ pub fn assert_mint_safe(mint: &InterfaceAccount<Mint>) -> Result<()> {
 
 /// Classic SPL freeze_authority is not a Token-2022 extension. Reject it unless the owner
 /// listed this mint. An allowlisted issuer can still freeze the vault and lock notes.
+pub fn master_edition_pda(mint: &Pubkey) -> Pubkey {
+    Pubkey::find_program_address(
+        &[
+            b"metadata",
+            TOKEN_METADATA_PROGRAM_ID.as_ref(),
+            mint.as_ref(),
+            b"edition",
+        ],
+        &TOKEN_METADATA_PROGRAM_ID,
+    )
+    .0
+}
+
+/// Supply-1 NFTs may keep a mint authority only when it is the Metaplex Master Edition PDA.
+pub fn assert_nft_mint_authority(mint: &InterfaceAccount<Mint>) -> Result<()> {
+    if mint.mint_authority.is_none() {
+        return Ok(());
+    }
+    require_keys_eq!(
+        mint.mint_authority.unwrap(),
+        master_edition_pda(&mint.key()),
+        LacunaError::BadMint
+    );
+    Ok(())
+}
+
 pub fn assert_freeze_allowed(
     mint: &InterfaceAccount<Mint>,
     allow: Option<&Account<FreezeAllow>>,
 ) -> Result<()> {
     if mint.freeze_authority.is_none() {
+        return Ok(());
+    }
+    if mint.freeze_authority.unwrap() == master_edition_pda(&mint.key()) {
         return Ok(());
     }
     let allow = allow.ok_or_else(|| error!(LacunaError::BadMint))?;
@@ -62,6 +92,9 @@ pub fn assert_freeze_allowed(
 
 pub fn assert_freeze_remaining(mint: &InterfaceAccount<Mint>, remaining: &[AccountInfo]) -> Result<()> {
     if mint.freeze_authority.is_none() {
+        return Ok(());
+    }
+    if mint.freeze_authority.unwrap() == master_edition_pda(&mint.key()) {
         return Ok(());
     }
     let (expected, _) = Pubkey::find_program_address(

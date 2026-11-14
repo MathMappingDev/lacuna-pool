@@ -24,6 +24,7 @@ use error::LacunaError;
 use field::*;
 use mint_safety::{
     assert_freeze_allowed, assert_freeze_remaining, assert_mint_no_transfer_fee, assert_mint_safe,
+    assert_nft_mint_authority,
 };
 use state::*;
 use verify::{parse_poi_proof, parse_proof, verify_poi, verify_proof};
@@ -61,6 +62,11 @@ pub mod lacuna_pool {
         config.refund_delay_slots = DEFAULT_REFUND_DELAY_SLOTS;
         config.innocence_root = [0u8; 32];
         config.poi_required = false;
+        config.pending_innocence_root = [0u8; 32];
+        config.pending_poi_required = false;
+        config.poi_pending = false;
+        config.poi_eta = 0;
+        config.innocence_history = [[0u8; 32]; POI_ROOT_HISTORY];
 
         let tree = &mut ctx.accounts.tree;
         tree.tree_number = 0;
@@ -197,41 +203,48 @@ pub mod lacuna_pool {
     pub fn set_innocence_root(ctx: Context<Admin>, root: [u8; 32]) -> Result<()> {
         require!(ctx.accounts.payer.key() == ctx.accounts.config.owner, LacunaError::NotOwner);
         require!(!is_zero(&root) && lt_field(&root), LacunaError::BadValue);
-        ctx.accounts.config.innocence_root = root;
-        Ok(())
+        schedule_poi(&mut ctx.accounts.config, Some(root), None)
     }
 
     pub fn set_poi_required(ctx: Context<Admin>, required: bool) -> Result<()> {
         require!(ctx.accounts.payer.key() == ctx.accounts.config.owner, LacunaError::NotOwner);
-        if required {
-            require!(
-                !is_zero(&ctx.accounts.config.innocence_root),
-                LacunaError::BadPoi
-            );
+        if !required {
+            ctx.accounts.config.poi_required = false;
+            ctx.accounts.config.pending_poi_required = false;
+            return Ok(());
         }
-        ctx.accounts.config.poi_required = required;
-        Ok(())
+        require!(
+            !is_zero(&ctx.accounts.config.innocence_root)
+                || !is_zero(&ctx.accounts.config.pending_innocence_root),
+            LacunaError::BadPoi
+        );
+        schedule_poi(&mut ctx.accounts.config, None, Some(true))
+    }
+
+    /// Anyone may apply a scheduled root / gate change after the delay.
+    pub fn apply_poi(ctx: Context<Admin>) -> Result<()> {
+        apply_poi_change(&mut ctx.accounts.config)
     }
 
     pub fn prove_innocence(
         ctx: Context<ProveInnocence>,
         nullifier: [u8; 32],
+        root: [u8; 32],
         packed: Vec<u8>,
     ) -> Result<()> {
-        require!(
-            !is_zero(&ctx.accounts.config.innocence_root),
-            LacunaError::BadPoi
-        );
+        require!(accepted_poi_root(&ctx.accounts.config, &root), LacunaError::BadPoi);
         require!(!is_zero(&nullifier) && lt_field(&nullifier), LacunaError::BadValue);
         require!(packed.len() == POI_PROOF_SIZE, LacunaError::BadBuffer);
         let parsed = parse_poi_proof(&packed)?;
-        require!(
-            parsed.public_inputs[0] == ctx.accounts.config.innocence_root,
-            LacunaError::BadPoi
-        );
+        require!(parsed.public_inputs[0] == root, LacunaError::BadPoi);
         require!(parsed.public_inputs[1] == nullifier, LacunaError::BadPoi);
         verify_poi(&parsed)?;
         ctx.accounts.poi_ok.bump = ctx.bumps.poi_ok;
+        Ok(())
+    }
+
+    pub fn close_poi_ok(ctx: Context<ClosePoiOk>, root: [u8; 32], _nullifier: [u8; 32]) -> Result<()> {
+        require!(!accepted_poi_root(&ctx.accounts.config, &root), LacunaError::BadPoi);
         Ok(())
     }
 
@@ -405,7 +418,7 @@ pub mod lacuna_pool {
         require!(ctx.accounts.mint.decimals == 0, LacunaError::BadValue);
         assert_mint_safe(&ctx.accounts.mint)?;
         assert_freeze_allowed(&ctx.accounts.mint, ctx.accounts.freeze_allow.as_ref())?;
-        require!(ctx.accounts.mint.mint_authority.is_none(), LacunaError::BadMint);
+        assert_nft_mint_authority(&ctx.accounts.mint)?;
         require!(ctx.accounts.mint.supply == 1, LacunaError::BadValue);
         require!(token_id == mint_field(&ctx.accounts.mint.key())?, LacunaError::BadValue);
         require_vault_ata(
@@ -489,8 +502,7 @@ pub mod lacuna_pool {
         let parsed = parse_proof(&ctx.accounts.proof.payload)?;
         let amount0 = field_u128(&parsed.public_inputs[5])?;
         let amount1 = field_u128(&parsed.public_inputs[6])?;
-        let relay_fee = field_u128(&parsed.public_inputs[11])?;
-        if amount0 > 0 || amount1 > 0 || relay_fee > 0 {
+        if amount0 > 0 || amount1 > 0 {
             require_poi(
                 &ctx.accounts.config,
                 ctx.remaining_accounts,
@@ -545,6 +557,18 @@ pub mod lacuna_pool {
         assert_mint_no_transfer_fee(&ctx.accounts.mint_in)?;
         assert_mint_no_transfer_fee(&ctx.accounts.mint_out)?;
         require!(ctx.accounts.escrow_ata.amount == 0, LacunaError::BadSwap);
+        require!(
+            ctx.accounts.transact.proof.filled as usize >= PROOF_BUFFER_SIZE,
+            LacunaError::BadBuffer
+        );
+        let prepared = parse_proof(&ctx.accounts.transact.proof.payload)?;
+        require_poi(
+            &ctx.accounts.transact.config,
+            ctx.remaining_accounts,
+            &prepared.public_inputs[1],
+            &prepared.public_inputs[2],
+            ctx.program_id,
+        )?;
         let signals = run_transact(
             &mut ctx.accounts.transact,
             ctx.program_id,
@@ -591,12 +615,64 @@ pub mod lacuna_pool {
         ctx.accounts.escrow_ata.reload()?;
         let received = ctx.accounts.escrow_ata.amount;
         require!(received > 0, LacunaError::BadSwap);
+        let vault_ata_info = {
+            let vault_ata = ctx
+                .accounts
+                .transact
+                .vault_ata0
+                .as_ref()
+                .ok_or(LacunaError::BadValue)?;
+            require_vault_ata(
+                &ctx.accounts.transact.config.vault,
+                &ctx.accounts.mint_in.key(),
+                &ctx.accounts.token_program.key(),
+                vault_ata,
+            )?;
+            vault_ata.to_account_info()
+        };
+        let fee = fee_of(received as u128, ctx.accounts.transact.config.swap_fee_bps)?;
+        let net: u64 = (received as u128)
+            .checked_sub(fee)
+            .ok_or(LacunaError::BadValue)?
+            .try_into()
+            .map_err(|_| LacunaError::BadValue)?;
+        require!(net > 0, LacunaError::BadValue);
+        if fee > 0 {
+            let bump = [ctx.bumps.escrow];
+            let seeds: &[&[u8]] = &[SEED_ESCROW, nullifier0.as_ref(), bump.as_ref()];
+            token_interface::transfer_checked(
+                CpiContext::new_with_signer(
+                    ctx.accounts.token_program.to_account_info(),
+                    TransferChecked {
+                        from: ctx.accounts.escrow_ata.to_account_info(),
+                        mint: ctx.accounts.mint_in.to_account_info(),
+                        to: vault_ata_info,
+                        authority: ctx.accounts.escrow.to_account_info(),
+                    },
+                    &[seeds],
+                ),
+                fee as u64,
+                ctx.accounts.mint_in.decimals,
+            )?;
+            ctx.accounts.escrow_ata.reload()?;
+            let token_state_in = ctx
+                .accounts
+                .transact
+                .token_state0
+                .as_mut()
+                .ok_or(LacunaError::BadValue)?;
+            token_state_in.fee_balance = token_state_in
+                .fee_balance
+                .checked_add(fee)
+                .ok_or(LacunaError::BadValue)?;
+        }
+        require!(ctx.accounts.escrow_ata.amount == net, LacunaError::BadSwap);
         let escrow = &mut ctx.accounts.escrow;
         escrow.bump = ctx.bumps.escrow;
         escrow.mint_in = mint_in;
         escrow.mint_out = ctx.accounts.mint_out.key();
         escrow.hop = ctx.accounts.hop_program.key();
-        escrow.amount_in = received;
+        escrow.amount_in = net;
         escrow.min_out = min_out;
         escrow.owner_hash = refund_owner_hash;
         escrow.out_owner_hash = out_owner_hash;
@@ -708,11 +784,9 @@ pub mod lacuna_pool {
             .ok_or(LacunaError::BadSwap)?;
         require!(gained >= escrow.min_out, LacunaError::Slippage);
         let credited = escrow.min_out as u128;
-        let fee = fee_of(credited, ctx.accounts.config.swap_fee_bps)?;
-        let net = credited - fee;
-        require!(net > 0, LacunaError::BadValue);
+        require!(credited > 0, LacunaError::BadValue);
         let surplus = (gained as u128)
-            .checked_sub(net)
+            .checked_sub(credited)
             .ok_or(LacunaError::BadValue)?;
         require_cipher_hash(&ctx.accounts.ciphertext, &escrow.out_cipher_hash)?;
         insert_shield(
@@ -729,7 +803,7 @@ pub mod lacuna_pool {
             false,
             false,
             escrow.out_owner_hash,
-            net,
+            credited,
             cipher(&ctx.accounts.ciphertext),
         )?;
         ctx.accounts.token_state_out.fee_balance = ctx
@@ -801,9 +875,7 @@ pub mod lacuna_pool {
             .checked_sub(before_vault)
             .ok_or(LacunaError::BadSwap)?;
         require!(received > 0, LacunaError::FeeOnTransfer);
-        let fee = fee_of(received as u128, ctx.accounts.config.swap_fee_bps)?;
-        let net = received as u128 - fee;
-        require!(net > 0, LacunaError::BadValue);
+        let net = received as u128;
         require_cipher_hash(&ctx.accounts.ciphertext, &escrow.refund_cipher_hash)?;
         insert_shield(
             ctx.program_id,
@@ -822,12 +894,6 @@ pub mod lacuna_pool {
             net,
             cipher(&ctx.accounts.ciphertext),
         )?;
-        ctx.accounts.token_state.fee_balance = ctx
-            .accounts
-            .token_state
-            .fee_balance
-            .checked_add(fee)
-            .ok_or(LacunaError::BadValue)?;
         close_escrow_ata(
             &ctx.accounts.token_program,
             &ctx.accounts.escrow_ata,
@@ -905,6 +971,62 @@ struct TransactSignals {
     external: [u8; 32],
 }
 
+fn accepted_poi_root(config: &Config, root: &[u8; 32]) -> bool {
+    if is_zero(root) {
+        return false;
+    }
+    if root == &config.innocence_root {
+        return true;
+    }
+    config.innocence_history.iter().any(|item| item == root)
+}
+
+fn schedule_poi(config: &mut Config, root: Option<[u8; 32]>, required: Option<bool>) -> Result<()> {
+    if let Some(root) = root {
+        config.pending_innocence_root = root;
+    } else if is_zero(&config.pending_innocence_root) {
+        config.pending_innocence_root = config.innocence_root;
+    }
+    if let Some(required) = required {
+        config.pending_poi_required = required;
+    } else if !config.poi_pending {
+        config.pending_poi_required = config.poi_required;
+    }
+    config.poi_pending = true;
+    config.poi_eta = Clock::get()?
+        .unix_timestamp
+        .saturating_add(POI_CHANGE_DELAY_SECS);
+    Ok(())
+}
+
+fn apply_poi_change(config: &mut Config) -> Result<()> {
+    require!(config.poi_pending, LacunaError::BadValue);
+    require!(
+        Clock::get()?.unix_timestamp >= config.poi_eta,
+        LacunaError::Timelock
+    );
+    if !is_zero(&config.pending_innocence_root) && config.pending_innocence_root != config.innocence_root {
+        if !is_zero(&config.innocence_root) {
+            let mut history = [[0u8; 32]; POI_ROOT_HISTORY];
+            history[0] = config.innocence_root;
+            history[1..].copy_from_slice(&config.innocence_history[..POI_ROOT_HISTORY - 1]);
+            config.innocence_history = history;
+        }
+        config.innocence_root = config.pending_innocence_root;
+    }
+    config.poi_required = config.pending_poi_required;
+    config.poi_pending = false;
+    Ok(())
+}
+
+fn marker_present(account: &AccountInfo, expected: &Pubkey, program_id: &Pubkey) -> Result<bool> {
+    if account.key != expected || account.owner != program_id {
+        return Ok(false);
+    }
+    let data = account.try_borrow_data()?;
+    Ok(data.len() >= Marker::SIZE && &data[..8] == Marker::DISCRIMINATOR)
+}
+
 fn require_poi<'info>(
     config: &Config,
     remaining: &[AccountInfo<'info>],
@@ -915,25 +1037,30 @@ fn require_poi<'info>(
     if !config.poi_required {
         return Ok(());
     }
-    let mut index = 0usize;
     for nullifier in [nullifier0, nullifier1] {
         if is_zero(nullifier) {
             continue;
         }
-        require!(index < remaining.len(), LacunaError::BadPoi);
-        let expected = Pubkey::find_program_address(
-            &[SEED_POI_OK, nullifier, &config.innocence_root],
-            program_id,
-        )
-        .0;
-        require_keys_eq!(*remaining[index].key, expected, LacunaError::BadPoi);
-        require!(remaining[index].owner == program_id, LacunaError::BadPoi);
-        let data = remaining[index].try_borrow_data()?;
-        require!(
-            data.len() >= Marker::SIZE && &data[..8] == Marker::DISCRIMINATOR,
-            LacunaError::BadPoi
-        );
-        index += 1;
+        let mut ok = false;
+        let mut roots = [[0u8; 32]; POI_ROOT_HISTORY + 1];
+        roots[0] = config.innocence_root;
+        roots[1..].copy_from_slice(&config.innocence_history);
+        for root in roots {
+            if is_zero(&root) {
+                continue;
+            }
+            let expected = Pubkey::find_program_address(&[SEED_POI_OK, nullifier, &root], program_id).0;
+            for account in remaining {
+                if marker_present(account, &expected, program_id)? {
+                    ok = true;
+                    break;
+                }
+            }
+            if ok {
+                break;
+            }
+        }
+        require!(ok, LacunaError::BadPoi);
     }
     Ok(())
 }
@@ -1565,7 +1692,7 @@ pub struct Admin<'info> {
 }
 
 #[derive(Accounts)]
-#[instruction(nullifier: [u8; 32])]
+#[instruction(nullifier: [u8; 32], root: [u8; 32])]
 pub struct ProveInnocence<'info> {
     #[account(mut)]
     pub payer: Signer<'info>,
@@ -1575,11 +1702,27 @@ pub struct ProveInnocence<'info> {
         init,
         payer = payer,
         space = Marker::SIZE,
-        seeds = [SEED_POI_OK, nullifier.as_ref(), config.innocence_root.as_ref()],
+        seeds = [SEED_POI_OK, nullifier.as_ref(), root.as_ref()],
         bump
     )]
     pub poi_ok: Account<'info, Marker>,
     pub system_program: Program<'info, System>,
+}
+
+#[derive(Accounts)]
+#[instruction(root: [u8; 32], nullifier: [u8; 32])]
+pub struct ClosePoiOk<'info> {
+    #[account(mut)]
+    pub payer: Signer<'info>,
+    #[account(seeds = [SEED_CONFIG], bump = config.bump)]
+    pub config: Box<Account<'info, Config>>,
+    #[account(
+        mut,
+        close = payer,
+        seeds = [SEED_POI_OK, nullifier.as_ref(), root.as_ref()],
+        bump
+    )]
+    pub poi_ok: Account<'info, Marker>,
 }
 
 #[derive(Accounts)]

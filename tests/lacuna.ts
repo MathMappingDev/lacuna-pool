@@ -51,6 +51,7 @@ import {
   shieldToken,
   spendable,
   splitGross,
+  applyPoi,
   submitProveInnocence,
   submitTransact,
   swapExecute,
@@ -548,6 +549,7 @@ describe("Lacuna Solana pool", function () {
     let tree = await loadTree(program);
     const note = (await scan(program, alice)).filter((item) => item.token === sellId).pop()!;
     const swapAmount = 400_000n;
+    const swapNet = splitGross(swapAmount).net;
     const changeValue = note.value - swapAmount;
     const change = outputOf(changeValue, alice.npk, randomBlinding(), sellId);
     const outBlinding = randomBlinding();
@@ -560,7 +562,7 @@ describe("Lacuna Solana pool", function () {
       mintIn: sell,
       mintOut: buy,
       hop: ammProgram.programId,
-      minOut: swapAmount,
+      minOut: swapNet,
       amountIn: swapAmount,
       inputs: [await spendable(alice, note, tree), emptySpend()],
       outputs: [change, outputOf(0n, 0n, 0n)],
@@ -580,7 +582,7 @@ describe("Lacuna Solana pool", function () {
       },
     });
     const swapIx = await ammProgram.methods
-      .swap(new anchor.BN(swapAmount.toString()))
+      .swap(new anchor.BN(swapNet.toString()))
       .accounts({
         user: prepared.escrow,
         ammAuthority: ammAuth,
@@ -609,7 +611,7 @@ describe("Lacuna Solana pool", function () {
             isSigner: key.pubkey.equals(prepared.escrow) ? false : key.isSigner,
           })),
         },
-        amountOut: swapAmount,
+        amountOut: swapNet,
         outNpk: alice.npk,
         outBlinding,
         outCiphertext: encryptNote({ value: 0n, blinding: outBlinding, token: buyId }, alice.viewingPublic),
@@ -634,14 +636,14 @@ describe("Lacuna Solana pool", function () {
           isSigner: key.pubkey.equals(prepared.escrow) ? false : key.isSigner,
         })),
       },
-      amountOut: swapAmount,
+      amountOut: swapNet,
       outNpk: alice.npk,
       outBlinding,
       outCiphertext: prepared.outCiphertext,
       tokenIdOut: buyId,
     });
     const buyNotes = (await scan(program, alice)).filter((item) => item.token === buyId);
-    expect(buyNotes[0].value).to.equal(splitGross(swapAmount).net);
+    expect(buyNotes[0].value).to.equal(swapNet);
 
     const bob = await createWallet();
     await mintTo(provider.connection, wallet, sell, payerSell.address, payer, 500_000);
@@ -982,7 +984,7 @@ describe("Lacuna Solana pool", function () {
         )
       ).feeBalance.toString(),
     );
-    expect(feesAfter - feesBefore).to.equal(parked - hopFill);
+    expect(feesAfter - feesBefore).to.equal(splitGross(parked).net - hopFill);
   });
 
   it("records a proof of innocence and gates public unshields when required", async function () {
@@ -1014,6 +1016,14 @@ describe("Lacuna Solana pool", function () {
     assoc.insert(aliceNote.commitment);
     const path = assoc.path(0);
     await program.methods.setInnocenceRoot([...be32(path.root)]).accounts({ payer }).rpc();
+    try {
+      await applyPoi({ program, payer });
+      expect.fail("expected Timelock");
+    } catch (error: unknown) {
+      expect(String(error)).to.match(/Timelock|custom program error/i);
+    }
+    await new Promise((resolve) => setTimeout(resolve, 1500));
+    await applyPoi({ program, payer });
 
     try {
       await proveInnocence({
@@ -1051,6 +1061,8 @@ describe("Lacuna Solana pool", function () {
     expect(marker).to.not.equal(null);
 
     await program.methods.setPoiRequired(true).accounts({ payer }).rpc();
+    await new Promise((resolve) => setTimeout(resolve, 1500));
+    await applyPoi({ program, payer });
     try {
       try {
         await submitTransact({
@@ -1092,6 +1104,8 @@ describe("Lacuna Solana pool", function () {
       assoc2.insert(spendNote.commitment);
       const path2 = assoc2.path(0);
       await program.methods.setInnocenceRoot([...be32(path2.root)]).accounts({ payer }).rpc();
+      await new Promise((resolve) => setTimeout(resolve, 1500));
+      await applyPoi({ program, payer });
       await submitProveInnocence({
         program,
         payer,
