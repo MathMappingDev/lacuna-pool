@@ -10,11 +10,13 @@ skip-lint = false
 lacuna_pool = "2JNUVMq3Qg3DM5SUFDXXaW1zjxDUkt8WMNtMAwJmJPiH"
 lacuna_relay = "BGWyueTRXKDyq2j1KbCT1LGYj6kegwEVEUFzbjPqgtA7"
 dummy_amm = "3t95TV1mKuYTnUdV6snomdNKUG9dBSTMSgVYNVGgoTah"
+lacuna_fee_router = "74ZsNNkY27wjjcrdoCRZi24NDWDbkxKDng543XWiVLEh"
 
 [programs.devnet]
 lacuna_pool = "2JNUVMq3Qg3DM5SUFDXXaW1zjxDUkt8WMNtMAwJmJPiH"
 lacuna_relay = "BGWyueTRXKDyq2j1KbCT1LGYj6kegwEVEUFzbjPqgtA7"
 dummy_amm = "3t95TV1mKuYTnUdV6snomdNKUG9dBSTMSgVYNVGgoTah"
+lacuna_fee_router = "74ZsNNkY27wjjcrdoCRZi24NDWDbkxKDng543XWiVLEh"
 
 [registry]
 url = "https://api.apr.dev"

@@ -1128,6 +1128,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "lacuna-fee-router"
+version = "1.0.0"
+dependencies = [
+ "anchor-lang",
+ "anchor-spl",
+]
+
+[[package]]
 name = "lacuna-pool"
 version = "1.0.0"
 dependencies = [

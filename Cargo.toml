@@ -3,6 +3,7 @@ members = [
     "programs/lacuna-pool",
     "programs/lacuna-relay",
     "programs/dummy-amm",
+    "programs/lacuna-fee-router",
 ]
 resolver = "2"
 

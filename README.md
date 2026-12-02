@@ -16,7 +16,7 @@ Devnet program ids (after you fund the deployer and run `npm run deploy:devnet`)
 ## How a private swap works
 
 1. Your proof unshields the input into a PDA escrow derived from the spent nullifier. Only that swap can sign it.
-2. `swap_execute` runs an **allowlisted** hop against that escrow. The swap fee is taken from the **input** at prepare, so a 1-unit `min_out` cannot dodge it. The output note is `min_out`; extra hop surplus is protocol fee. Leftover input is credited to the treasury. The input ATA must end empty. Native SOL and transfer-fee mints cannot be swap legs.
+2. `swap_execute` runs an **allowlisted** hop against that escrow. The pool swap fee is taken from the **input** at prepare, so a 1-unit `min_out` cannot dodge it. The output note is `min_out`; extra hop surplus is protocol fee. Leftover input is credited to the treasury. The input ATA must end empty. Native SOL and transfer-fee mints cannot be swap legs. To charge a second fee on the route itself, allowlist `lacuna-fee-router` as the hop. It keeps one fee, at most 1%, and the owner can change that fee address at any time. It takes its fee from the input, then forwards the rest to the router the quoter picked.
 3. Output is shielded to the `owner_hash` bound in the proof. The hop cannot touch the rest of the pool.
 4. If the hop never runs, `swap_refund` returns the remaining escrow (already net of the prepare fee) to a note for that same `owner_hash`. Refund stays available when swaps are paused. The preparing payer can refund immediately; after `refund_delay_slots` (default 200, owner-set 150–300) anyone may, and they cannot choose the recipient. Escrow and ATA rent return to the preparer.
 
